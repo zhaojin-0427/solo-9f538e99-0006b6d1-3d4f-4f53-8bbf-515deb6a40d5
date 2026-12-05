@@ -6,6 +6,7 @@ import pytest
 
 from app.solver import (
     GridError,
+    diagnose_hints,
     feasible_masks,
     gaps_from_mask,
     legal_tuck_gaps,
@@ -13,6 +14,7 @@ from app.solver import (
     parse_grid,
     row_segments,
     solve,
+    scan_record_violations,
 )
 
 
@@ -276,3 +278,86 @@ def test_randomized_against_brute_force():
                 assert m == recorded[r]
         # 保留行数确实是最大可行前缀
         assert res["retained"] <= sum(woven)
+
+
+def test_diagnose_scenario_one_hint_chain():
+    # 验收场景 1：L=2，AAAB/AAAA/AAAA，实录 [1]、[2,3]、[2]
+    grid = parse_grid("AAAB\nAAAA\nAAAA")
+    w = len(grid[0])
+    rec = [mask_from_gaps([1], w), mask_from_gaps([2, 3], w),
+           mask_from_gaps([2], w)]
+    h = diagnose_hints(grid, 2, rec, [True, True, True])
+    assert h["solvable"] is True
+    # 第一处违规在第 2 行（与行 1 同缝 2），必拆区间只有 [2]
+    assert h["first_violation_row"] == 2
+    assert [v["kind"] for v in h["violations"]] == ["conflict"]
+    assert h["span_rows"] == [2]
+    # 最优最少拆行还证实行 1 必拆
+    assert h["forced_rows"] == [1, 2]
+    # 报拆顺序为末行优先：先 2（区间），再 1（额外证实）
+    assert h["steps"] == [
+        {"row": 2, "kind": "span"},
+        {"row": 1, "kind": "proven"},
+    ]
+    assert h["next_row"] == 2
+
+
+def test_diagnose_after_guided_rips_refreshes_chain():
+    # 拆掉行 2 后，剩余实录 0、1 已无直接违规，但行 1 仍被证实必拆
+    grid = parse_grid("AAAB\nAAAA\nAAAA")
+    w = len(grid[0])
+    rec = [mask_from_gaps([1], w), mask_from_gaps([2, 3], w), 0]
+    h = diagnose_hints(grid, 2, rec, [True, True, False])
+    assert h["first_violation_row"] is None
+    assert h["violations"] == []
+    assert h["span_rows"] == []
+    assert h["forced_rows"] == [1]
+    assert h["steps"] == [{"row": 1, "kind": "proven"}]
+    # 再拆行 1 后只剩合法前缀行 0：无提示步骤
+    h2 = diagnose_hints(grid, 2, [mask_from_gaps([1], w), 0, 0],
+                        [True, False, False])
+    assert h2["steps"] == [] and h2["next_row"] is None
+    assert h2["forced_rows"] == []
+
+
+def test_diagnose_scenario_two_empty_records_l2_then_l4():
+    # 验收场景 2：L=2，AAAB/ABAB，两行录空藏线
+    grid = parse_grid("AAAB\nABAB")
+    h2 = diagnose_hints(grid, 2, [0, 0], [True, True])
+    assert h2["solvable"] is True
+    # 行 0 空藏线使 A 段天然固线间距 3 > L=2：浮线超限，首违规在行 0
+    assert h2["first_violation_row"] == 0
+    assert h2["violations"][0]["kind"] == "float"
+    assert h2["span_rows"] == [0, 1]
+    assert h2["forced_rows"] == [0, 1]
+    # 当前末行是行 1，第一步必须指向行 1
+    assert h2["next_row"] == 1
+    assert h2["steps"][0] == {"row": 1, "kind": "span"}
+    # 改 L=4 后空藏线合法，无需拆行
+    h4 = diagnose_hints(grid, 4, [0, 0], [True, True])
+    assert h4["solvable"] and h4["steps"] == []
+    assert h4["first_violation_row"] is None
+
+
+def test_diagnose_unsolvable_reports_only_no_solution():
+    # L=1 的 AAAB×3：唯一可行掩码三行相同且相邻冲突，从头织也无解
+    grid = parse_grid("AAAB\nAAAB\nAAAB")
+    m = mask_from_gaps([1, 2], len(grid[0]))
+    h = diagnose_hints(grid, 1, [m, m, m], [True, True, True])
+    assert h["solvable"] is False
+    assert h["steps"] == [] and h["next_row"] is None
+    assert h["span_rows"] == []
+    # 违规仍可扫描出来用于诊断文案，但不产生报拆链
+    assert any(v["kind"] == "conflict" for v in h["violations"])
+
+
+def test_scan_violations_kinds():
+    grid = parse_grid("AAAB\nAAAA\nAAAA")
+    w = len(grid[0])
+    # 行 0 录边界缝 3（boundary）；行 1 空藏线在 L=1 下浮线超限（float）
+    # 注意 L=1 时行1 空掩码非法；构造：
+    rec = [mask_from_gaps([3], w), 0, 0]
+    vs = scan_record_violations(grid, 1, rec, [True, True, True])
+    kinds = {(v["row"], v["kind"]) for v in vs}
+    assert (0, "boundary") in kinds
+    assert (1, "float") in kinds

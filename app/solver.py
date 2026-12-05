@@ -155,6 +155,104 @@ def _validate_recorded(mask: int, legal: int, feas: frozenset[int]) -> str | Non
     return None
 
 
+def scan_record_violations(
+    grid: list[list[int]],
+    limit: int,
+    recorded_masks: list[int],
+    woven: list[bool],
+) -> list[dict]:
+    """扫描从首行起的连续已织前缀上的全部实录违规。
+
+    每条违规为 ``{"row", "kind", "reason"}``，kind 取值：
+    ``boundary``（藏在段边界/针幅外）、``float``（浮线超限）、
+    ``conflict``（与上一行在同一针缝藏线）。遇到第一条未织行即停止。
+    """
+    n = len(grid)
+    width = len(grid[0])
+    feas = [feasible_masks(row, limit) for row in grid]
+    legal_masks = [
+        sum(1 << (g - 1) for g in legal_tuck_gaps(row)) for row in grid
+    ]
+    violations: list[dict] = []
+    prev = 0
+    for r in range(n):
+        if not woven[r]:
+            break
+        m = recorded_masks[r]
+        if m & ~legal_masks[r]:
+            violations.append({
+                "row": r,
+                "kind": "boundary",
+                "reason": _validate_recorded(m, legal_masks[r], feas[r])
+                or "藏线落在色段边界缝（天然固线点）或针幅之外",
+            })
+        else:
+            err = _validate_recorded(m, legal_masks[r], feas[r])
+            if err is not None:
+                violations.append({"row": r, "kind": "float", "reason": err})
+        if r > 0 and (m & prev):
+            shared = gaps_from_mask(m & prev, width)
+            violations.append({
+                "row": r,
+                "kind": "conflict",
+                "reason": f"与上一行（行 {r - 1}）在同一针缝 {shared} 藏线",
+            })
+        prev = m
+    return violations
+
+
+def diagnose_hints(
+    grid: list[list[int]],
+    limit: int,
+    recorded_masks: list[int] | None = None,
+    woven: list[bool] | None = None,
+) -> dict:
+    """快速给出“先拆哪些行”的提示链（不包含补织针位方案）。
+
+    提示规则
+    --------
+    - 图样从头织也无解时：``solvable=False``、``steps=[]``，调用方只报无解、
+      实录原样保留。
+    - 否则取最优返工解的 ``rows_to_rip``（最少拆行、再最少藏线）作为
+      “已证实必拆行”，按报拆顺序（末行优先）组成 ``steps``。
+    - ``span_rows`` 是从**第一处实录违规行到图样末行**的区间，按需求先行
+      标出的必拆区间；``steps`` 中落在区间内的步标记 ``span``，
+      因前缀保留失败而额外证实必须拆的更早行标记 ``proven``。
+
+    返回字段见 :func:`solve` 与本函数体；刻意不返回 masks/tuck_gaps，
+    以便织工在完整针位方案算出之前就按提示拆行。
+    """
+    res = solve(grid, limit, recorded_masks, woven)
+    n = len(grid)
+    if recorded_masks is None:
+        recorded_masks = [0] * n
+    if woven is None:
+        woven = [m != 0 for m in recorded_masks]
+    violations = scan_record_violations(grid, limit, recorded_masks, woven)
+    first = violations[0]["row"] if violations else res["prefix_fail_row"]
+    span_rows = list(range(first, n)) if first is not None and res["solvable"] else []
+    span_set = set(span_rows)
+    forced_rows = list(res["rows_to_rip"]) if res["solvable"] else []
+    steps = [
+        {"row": r, "kind": "span" if r in span_set else "proven"}
+        for r in reversed(forced_rows)
+    ]
+    first_reason = next((v["reason"] for v in violations if v["row"] == first),
+                        res["prefix_fail_reason"])
+    return {
+        "solvable": res["solvable"],
+        "retained": res["retained"],
+        "violations": violations,
+        "first_violation_row": first,
+        "first_violation_reason": first_reason,
+        "span_rows": span_rows,
+        "forced_rows": forced_rows,
+        "steps": steps,
+        "next_row": steps[0]["row"] if steps else None,
+        "recorded_tuck_count": res["recorded_tuck_count"],
+    }
+
+
 def solve(
     grid: list[list[int]],
     limit: int,

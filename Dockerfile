@@ -2,7 +2,8 @@ FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    JACQUARD_DB=/data/jacquard.db
+    JACQUARD_DB=/data/jacquard.db \
+    SOLVE_DELAY=0
 
 WORKDIR /app
 

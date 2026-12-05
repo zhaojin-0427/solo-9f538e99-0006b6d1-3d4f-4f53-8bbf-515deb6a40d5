@@ -207,3 +207,163 @@ def test_grid_parse_matches_stored(client):
     assert st["grid"] == parse_grid(text)
     assert st["symbols"] == ["A", "B"]
     assert st["width"] == 4 and st["height"] == 2
+
+
+# ---------- 渐进拆行提示 ----------
+
+def test_hint_chain_guided_unravel_and_adopted_plan(client):
+    """验收场景 1 的 API 版：S1 三行实录，提示链 [行2, 行1]，
+    在 SOLVE_DELAY=1s 的完整求解返回前完成两次提示报拆，
+    慢任务结束后按剩余实录（只剩行 0）采纳完整方案。"""
+    st = create(client, "AAAB\nAAAA\nAAAA", 2)
+    pid = st["id"]
+    for r, gaps in ((0, [1]), (1, [2, 3]), (2, [2])):
+        rr = client.post(f"/api/patterns/{pid}/rows/{r}/record", json={"gaps": gaps})
+        assert rr.status_code == 200, rr.get_json()
+    version_before = client.get(f"/api/patterns/{pid}").get_json()["version"]
+    assert version_before == 4  # 新建 v1 + 三次录入
+
+    h = client.post(f"/api/patterns/{pid}/hints").get_json()["hint"]
+    assert h["solvable"] is True
+    assert h["first_violation_row"] == 2
+    assert h["span_rows"] == [2]                 # 第一处违规 -> 末行
+    assert h["forced_rows"] == [1, 2]            # 额外证实行 1 必拆
+    assert [s["row"] for s in h["steps"]] == [2, 1]
+    assert h["steps"][0]["kind"] == "span"
+    assert h["steps"][1]["kind"] == "proven"
+
+    t0 = time.time()
+    job = client.post(f"/api/patterns/{pid}/solve").get_json()
+    job_id = job["job_id"]
+    assert job["hint"]["hint_id"]                # 求解响应立即带提示
+
+    # 第一步：按提示报拆当前末行 2（使用求解任务签发的提示）
+    h1 = job["hint"]
+    r = client.post(f"/api/patterns/{pid}/unravel-hint",
+                    json={"hint_id": h1["hint_id"], "row": h1["next_row"]})
+    assert r.status_code == 200, r.get_json()
+    body = r.get_json()
+    assert body["unraveled_row"] == 2
+    assert body["state"]["woven_count"] == 2
+    assert body["hint"]["next_row"] == 1
+    assert body["hint"]["steps"][0]["row"] == 1
+    hid2 = body["hint"]["hint_id"]
+
+    # 第二步：按新提示报拆行 1
+    r = client.post(f"/api/patterns/{pid}/unravel-hint",
+                    json={"hint_id": hid2, "row": 1})
+    assert r.status_code == 200, r.get_json()
+    body2 = r.get_json()
+    assert body2["unraveled_row"] == 1
+    assert body2["state"]["woven_count"] == 1
+    assert body2["hint"]["steps"] == []          # 提示链走完
+
+    # 两次报拆都发生在 1s 延时的完整求解完成之前
+    assert time.time() - t0 < 0.9
+
+    # 重复提交已消费的提示 -> 拒绝
+    r = client.post(f"/api/patterns/{pid}/unravel-hint",
+                    json={"hint_id": hid2, "row": 1})
+    assert r.status_code == 409
+    assert r.get_json()["code"] == "hint_invalid"
+
+    job_res = wait_job(client, job_id)
+    assert job_res["status"] == "done"
+    assert job_res["adopted"] is True
+    st = client.get(f"/api/patterns/{pid}").get_json()
+    assert st["version"] == version_before + 2   # 两次提示报拆各 +1
+    assert st["solution"] is not None
+    assert st["solution"]["version"] == st["version"]
+    sol = st["solution"]["payload"]
+    # 完整方案按剩余实录（仅行 0=[1]）出图：待拆清单为空，补织 [2]、[1,3]
+    assert sol["solvable"] is True
+    assert sol["retained"] == 1
+    assert sol["rows_to_rip"] == []
+    assert sol["tuck_gaps"] == [[1], [2], [1, 3]]
+
+
+def test_old_hint_rejected_after_limit_change_scenario2(client):
+    """验收场景 2：L=2 的 AAAB/ABAB 录空藏线 -> 提示出现；改 L=4 后
+    提交旧提示必须被拒绝，并退回显示当前实录。"""
+    st = create(client, "AAAB\nABAB", 2)
+    pid = st["id"]
+    assert client.post(f"/api/patterns/{pid}/rows/0/record",
+                      json={"gaps": []}).status_code == 200
+    assert client.post(f"/api/patterns/{pid}/rows/1/record",
+                      json={"gaps": []}).status_code == 200
+    st = client.get(f"/api/patterns/{pid}").get_json()
+    assert st["woven_count"] == 2  # 空藏线也是一条实录
+
+    h = client.post(f"/api/patterns/{pid}/hints").get_json()["hint"]
+    assert h["solvable"] is True
+    assert h["first_violation_row"] == 0
+    assert h["span_rows"] == [0, 1]
+    assert h["next_row"] == 1  # 提示指向当前末行
+
+    # 提示指向的不是当前末行（报行 0）-> target_mismatch，实录不动
+    r = client.post(f"/api/patterns/{pid}/unravel-hint",
+                    json={"hint_id": h["hint_id"], "row": 0})
+    assert r.status_code == 409
+    assert r.get_json()["code"] == "target_mismatch"
+    st = client.get(f"/api/patterns/{pid}").get_json()
+    assert st["woven_count"] == 2
+
+    # 改 L=4：旧提示与 session 失效
+    r = client.patch(f"/api/patterns/{pid}/limit", json={"max_float": 4})
+    assert r.status_code == 200 and r.get_json()["max_float"] == 4
+
+    # 试提交旧提示 -> 409，错误体带回当前实录
+    r = client.post(f"/api/patterns/{pid}/unravel-hint",
+                   json={"hint_id": h["hint_id"], "row": 1})
+    assert r.status_code == 409
+    body = r.get_json()
+    assert body["code"] == "hint_invalid"
+    assert body["state"]["max_float"] == 4
+    assert body["state"]["woven_count"] == 2
+    assert all(row["recorded_gaps"] == [] for row in body["state"]["rows"])
+
+    # L=4 下空藏线合法：新提示没有可拆行
+    h4 = client.post(f"/api/patterns/{pid}/hints").get_json()["hint"]
+    assert h4["steps"] == [] and h4["forced_rows"] == []
+
+
+def test_record_edit_invalidates_outstanding_hint(client):
+    st = create(client, "AAAB\nAAAA\nAAAA", 2)
+    pid = st["id"]
+    for r, gaps in ((0, [1]), (1, [2, 3]), (2, [2])):
+        client.post(f"/api/patterns/{pid}/rows/{r}/record", json={"gaps": gaps})
+    hid = client.post(f"/api/patterns/{pid}/hints").get_json()["hint"]["hint_id"]
+    # 重录第 0 行属于“其他实录改动”
+    r = client.post(f"/api/patterns/{pid}/rows/0/record", json={"gaps": [2]})
+    assert r.status_code == 200
+    r = client.post(f"/api/patterns/{pid}/unravel-hint",
+                    json={"hint_id": hid, "row": 2})
+    assert r.status_code == 409 and r.get_json()["code"] == "hint_invalid"
+    # 实录未被提示路径删除（三次录入仍在）
+    st = client.get(f"/api/patterns/{pid}").get_json()
+    assert st["woven_count"] == 3
+
+
+def test_hint_unsolvable_keeps_records(client):
+    # L=1 的 AAAB×2：唯一可行掩码两行相同且冲突 -> 从头织也无解
+    st = create(client, "AAAB\nAAAB", 1)
+    pid = st["id"]
+    client.post(f"/api/patterns/{pid}/rows/0/record", json={"gaps": [1, 2]})
+    client.post(f"/api/patterns/{pid}/rows/1/record", json={"gaps": [1, 2]})
+    h = client.post(f"/api/patterns/{pid}/hints").get_json()["hint"]
+    assert h["solvable"] is False
+    assert h["steps"] == [] and h["next_row"] is None
+    # 求解任务也只报无解，实录照留
+    job = client.post(f"/api/patterns/{pid}/solve").get_json()
+    wait_job(client, job["job_id"])
+    st = client.get(f"/api/patterns/{pid}").get_json()
+    assert st["woven_count"] == 2
+    assert st["solution"]["payload"]["solvable"] is False
+
+
+def test_guided_unravel_unknown_hint_409(client):
+    st = create(client, "AABB\nBBAA", 2)
+    pid = st["id"]
+    r = client.post(f"/api/patterns/{pid}/unravel-hint",
+                    json={"hint_id": "h-does-not-exist", "row": 0})
+    assert r.status_code == 409 and r.get_json()["code"] == "hint_invalid"

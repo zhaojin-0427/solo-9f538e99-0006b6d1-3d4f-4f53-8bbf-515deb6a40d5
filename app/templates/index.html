@@ -85,6 +85,27 @@
           vertical-align: -2px; margin-right: 6px; }
   @keyframes sp { to { transform: rotate(360deg); } }
   code { background: #eef2f8; padding: 1px 5px; border-radius: 4px; }
+  .hintbox { border-radius: 8px; padding: 10px 14px; margin: 10px 0;
+             font-size: 13px; line-height: 1.7; border: 1px solid #ecd49a;
+             background: #fef6e4; color: #6b4e10; }
+  .hintbox.neutral { background: #f7f9fc; border-color: var(--line); color: var(--muted); }
+  .hintbox.bad { background: #fdecea; border-color: #f2b6b0; color: var(--rip); }
+  .hintbox.ok { background: #e6f4ea; border-color: #9ed3af; color: var(--tuck); }
+  .hintbox .hint-title { font-weight: 700; font-size: 13px; }
+  .hint-steps { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 8px 0 2px; }
+  .hint-chip { font-size: 12px; padding: 3px 11px; border-radius: 999px;
+               border: 1px solid var(--warn); background: #fff; color: var(--warn); }
+  .hint-chip.next { background: var(--warn); color: #fff; font-weight: 700; }
+  .hint-chip.done { border-color: #9ed3af; background: #e6f4ea; color: var(--tuck);
+                    text-decoration: line-through; }
+  button.hint-btn { background: var(--warn); margin-top: 8px; }
+  tr.hint-zone .cell { outline: 2px dashed var(--warn); outline-offset: -2px; }
+  tr.hint-zone .rownum { color: var(--warn); font-weight: 700; }
+  tr.hint-force .cell { outline: 2px solid var(--rip); outline-offset: -2px; }
+  tr.hint-force .rownum { color: var(--rip); font-weight: 700; }
+  .tag-hint { font-size: 10px; padding: 0 5px; border-radius: 3px; margin-left: 4px;
+              background: var(--warn); color: #fff; vertical-align: 1px; }
+  .tag-proven { background: var(--rip); }
 </style>
 </head>
 <body>
@@ -119,7 +140,8 @@
         <div class="stat">剩余已织行：<b id="wovenStat">0</b> 行　<span id="wovenRows"></span></div>
         <div class="toolbar" style="margin:10px 0">
           <button id="solveBtn">计算返工方案</button>
-          <button id="unravelBtn" class="danger">从末行报拆 1 行</button>
+          <button id="hintBtn" class="secondary">获取拆行提示（先拆）</button>
+          <button id="unravelBtn" class="danger">手工从末行报拆 1 行</button>
           <button id="refreshBtn" class="secondary">刷新</button>
           <label style="margin:0">修改 L：
             <input id="limitEdit" type="number" min="1" style="width:90px;display:inline-block">
@@ -127,6 +149,7 @@
           <button id="limitBtn" class="secondary">应用</button>
         </div>
         <div id="solveStatus"></div>
+        <div id="hintPanel"></div>
         <div class="legend">
           <span class="lg-v0">颜色 A</span><span class="lg-v1">颜色 B</span>
           <span class="lg-rip">红框＝待拆行</span><span class="lg-tuck">▼＝藏线针缝</span>
@@ -153,6 +176,8 @@ const $ = (id) => document.getElementById(id);
 let state = null;
 let stateVersion = null;
 let pollTimer = null;
+let currentHint = null;          // 最近一次有效的拆行提示对象
+let guidedRipLog = [];           // 本轮按提示已报拆的行号（按顺序）
 
 function showBanner(el, kind, text) {
   el.className = "banner show " + kind;
@@ -163,7 +188,12 @@ function clearBanner(el) { el.className = "banner"; el.textContent = ""; }
 async function api(path, opts) {
   const resp = await fetch(path, opts);
   const body = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error(body.error || ("HTTP " + resp.status));
+  if (!resp.ok) {
+    const err = new Error(body.error || ("HTTP " + resp.status));
+    err.body = body;
+    err.status = resp.status;
+    throw err;
+  }
   return body;
 }
 
@@ -184,6 +214,8 @@ async function loadPatterns(activeId) {
 async function loadPattern(id) {
   state = await api(`/api/patterns/${id}`);
   stateVersion = state.version;
+  currentHint = null;
+  guidedRipLog = [];
   applyState();
   loadPatterns(id);
 }
@@ -207,6 +239,7 @@ function applyState() {
   $("wovenRows").textContent = wovenIdx.length ? "（行 " + wovenIdx.join(", ") + "）" : "";
   $("rowIdx").max = state.height - 1;
   renderGrid();
+  renderHintPanel();
 }
 
 function renderGrid() {
@@ -214,6 +247,8 @@ function renderGrid() {
   host.innerHTML = "";
   const sol = state.solution && state.solution.version === state.version
     ? state.solution.payload : null;
+  // 完整方案未出图时，用提示链在图上先行标注必拆行
+  const hintMark = (!sol && currentHint && currentHint.solvable) ? currentHint : null;
   const W = state.width;
   const table = document.createElement("table");
   table.className = "grid";
@@ -238,10 +273,16 @@ function renderGrid() {
     const tr = document.createElement("tr");
     const rip = sol && sol.rows_to_rip.includes(r);
     const retain = sol && sol.solvable && r < sol.retained;
-    tr.className = [rip ? "rip" : "", retain ? "retain" : ""].join(" ");
+    const inSpan = !!(hintMark && hintMark.span_rows.includes(r));
+    const inProven = !!(hintMark && hintMark.forced_rows.includes(r)
+                        && !hintMark.span_rows.includes(r));
+    tr.className = [rip ? "rip" : "", retain ? "retain" : "",
+                     inSpan ? "hint-zone" : "", inProven ? "hint-force" : ""].join(" ");
     const label = document.createElement("td");
     label.className = "rownum";
-    label.textContent = `行${r}${row.woven ? "（已织）" : ""}`;
+    label.innerHTML = `行${r}${row.woven ? "（已织）" : ""}` +
+      (inSpan ? '<span class="tag-hint">必拆区间</span>' : "") +
+      (inProven ? '<span class="tag-hint tag-proven">已证实必拆</span>' : "");
     tr.appendChild(label);
 
     const planGaps = sol ? sol.tuck_gaps[r] : [];
@@ -267,6 +308,11 @@ function renderGrid() {
     table.appendChild(tr);
 
     // 行说明行
+    const hintNote = !sol && hintMark
+      ? (inSpan ? "｜<b style='color:var(--warn)'>提示：第一处违规→末行必拆区间</b>"
+        : inProven ? "｜<b style='color:var(--rip)'>提示：已证实必拆（在最少拆行链上）</b>"
+        : "")
+      : "";
     const note = document.createElement("tr");
     note.innerHTML = `<td></td><td colspan="${2 * W - 1}" class="hint" style="text-align:left">
       合法藏线缝：[${row.legal_gaps.join(", ") || "无"}]
@@ -274,7 +320,7 @@ function renderGrid() {
       ${sol ? `｜方案：[${planGaps.join(", ") || "无"}]` +
         (rip ? "　<b style='color:var(--rip)'>← 待拆</b>" :
         (retain ? "　<b style='color:var(--tuck)'>← 保留</b>" :
-        "　<b style='color:var(--tuck)'>← 补织</b>")) : ""}
+        "　<b style='color:var(--tuck)'>← 补织</b>")) : hintNote}
     </td>`;
     table.appendChild(note);
   });
@@ -299,6 +345,84 @@ function renderGrid() {
     "提示：每行合法缝随色段变化，录入非法缝会被拒绝；边界缝是天然固线点，不能录入。";
 }
 
+// ---------- 渐进拆行提示 ----------
+function renderHintPanel() {
+  const host = $("hintPanel");
+  if (!host) return;
+  if (!state) { host.innerHTML = ""; host.className = "hintbox neutral"; return; }
+  const h = currentHint;
+  const logTxt = guidedRipLog.length
+    ? `　本轮已按提示报拆：行 ${guidedRipLog.join("、")}（共 ${guidedRipLog.length} 行）` : "";
+  if (!h) {
+    host.className = "hintbox neutral";
+    host.innerHTML = `💡 <b>补织针位还没算出来也能先拆。</b>点“获取拆行提示（先拆）”，
+      立即标出“第一处违规→末行”的必拆区间及已证实必拆行，再按提示逐行报拆。${logTxt}`;
+    return;
+  }
+  if (!h.solvable) {
+    host.className = "hintbox bad";
+    host.innerHTML = `⛔ <b>该图样在 L=${state.max_float} 下从头织也无解：</b>` +
+      `${h.first_violation_reason || "相邻行藏线缝冲突无法避免"}。<br>` +
+      `只报无解，全部实录原样保留；可放宽浮线上限 L 后重新获取提示/求解。${logTxt}`;
+    return;
+  }
+  if (!h.steps || h.steps.length === 0) {
+    host.className = "hintbox ok";
+    host.innerHTML = `✓ <b>当前实录已无需按提示拆除的行。</b>` +
+      (h.first_violation_row !== null && h.first_violation_row !== undefined
+        ? `（首处违规在行 ${h.first_violation_row}，相关必拆行已报拆完毕）` : "") +
+      ` 完整方案将按剩余实录出图，待拆清单只列尚未报拆的行。${logTxt}`;
+    return;
+  }
+  const next = h.steps[0];
+  const chips = h.steps.map((s, i) =>
+    `<span class="hint-chip ${i === 0 ? "next" : ""}">行${s.row}` +
+    `${s.kind === "proven" ? "·已证实" : "·违规区间"}</span>`).join("");
+  const viol = (h.violations || []).slice(0, 3)
+    .map(v => `行${v.row}：${v.reason}`).join("；");
+  host.className = "hintbox";
+  host.innerHTML =
+    `<div class="hint-title">拆行提示（完整针位方案尚未算出）· 提示 v${h.version}` +
+    `${h.job_id ? " · 关联求解任务" : ""}</div>` +
+    `<div style="margin-top:4px">${viol ? "实录违规：" + viol :
+      "当前实录行间暂无直接违规，但可行性检查证实以下行仍在必拆链上："}</div>` +
+    `<div class="hint-steps">${chips}</div>` +
+    `<button id="hintUnravelBtn" class="danger hint-btn">按提示报拆当前末行：行 ${next.row}</button>` +
+    `<span class="hint" style="margin-left:10px">入账只认仍有效、且指向当前末行的提示；` +
+    `报拆后实录立即更新并给出下一提示。${logTxt}</span>`;
+  const btn = $("hintUnravelBtn");
+  if (btn) btn.onclick = () => hintUnravel(h.hint_id, next.row, btn);
+}
+
+async function hintUnravel(hintId, row, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const body = await api(`/api/patterns/${state.id}/unravel-hint`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ hint_id: hintId, row })
+    });
+    state = body.state;
+    stateVersion = state.version;
+    currentHint = body.hint;
+    guidedRipLog.push(body.unraveled_row);
+    applyState();
+    showBanner($("mainBanner"), "warn",
+      `已按提示拆除行 ${body.unraveled_row}，实录立即更新（v${state.version}）。` +
+      `同一次求解继续，完整方案按剩余实录出图。`);
+  } catch (e) {
+    // 旧提示失效/指向的不是当前末行：用服务器返回的当前实录退回显示
+    if (e.body && e.body.state) {
+      state = e.body.state;
+      stateVersion = state.version;
+      currentHint = null;
+      applyState();
+    }
+    renderHintPanel();
+    showBanner($("mainBanner"), "err", e.message);
+  }
+}
+
 // ---------- 新建图样 ----------
 $("createBtn").onclick = async () => {
   try {
@@ -312,6 +436,7 @@ $("createBtn").onclick = async () => {
       })
     });
     state = body; stateVersion = state.version;
+    currentHint = null; guidedRipLog = [];
     clearBanner($("mainBanner"));
     applyState();
     loadPatterns(state.id);
@@ -329,22 +454,41 @@ $("recordBtn").onclick = async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ gaps })
     });
-    state = body; applyState();
+    state = body;
+    currentHint = null; guidedRipLog = [];  // 实录改动使旧提示失效
+    applyState();
     showBanner($("recordMsg"), "ok", `行 ${r} 实录已保存（版本 v${state.version}）`);
   } catch (e) { showBanner($("recordMsg"), "err", e.message); }
 };
 
-// ---------- 从末行报拆 ----------
+// ---------- 手工从末行报拆（非提示路径，会作废提示与在途方案） ----------
 $("unravelBtn").onclick = async () => {
   try {
     const body = await api(`/api/patterns/${state.id}/unravel`, { method: "POST" });
-    state = body; applyState();
+    state = body;
+    currentHint = null; guidedRipLog = [];
+    applyState();
     showBanner($("mainBanner"), "warn",
-      `已拆除末行实录（行 ${body.unraveled_row}），剩余已织行立即更新；旧指引作废。`);
+      `已手工拆除末行实录（行 ${body.unraveled_row}），剩余已织行立即更新；旧提示与旧指引作废。`);
   } catch (e) { showBanner($("mainBanner"), "err", e.message); }
 };
 
-// ---------- 改 L ----------
+// ---------- 仅获取拆行提示（不启动完整求解） ----------
+$("hintBtn").onclick = async () => {
+  try {
+    const body = await api(`/api/patterns/${state.id}/hints`, { method: "POST" });
+    state = body.state;
+    stateVersion = state.version;
+    currentHint = body.hint;
+    applyState();
+    showBanner($("mainBanner"), "warn",
+      currentHint.solvable
+        ? `提示已生成（v${state.version}）：完整针位方案算出前，可按提示逐行报拆。`
+        : "该图样从头织也无解，提示只报无解，实录照留。");
+  } catch (e) { showBanner($("mainBanner"), "err", e.message); }
+};
+
+// ---------- 改 L（旧提示与迟到方案失效） ----------
 $("limitBtn").onclick = async () => {
   try {
     state = await api(`/api/patterns/${state.id}/limit`, {
@@ -352,43 +496,68 @@ $("limitBtn").onclick = async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ max_float: parseInt($("limitEdit").value, 10) })
     });
+    currentHint = null; guidedRipLog = [];
     applyState();
+    showBanner($("mainBanner"), "warn",
+      `浮线上限已改为 L=${state.max_float}（v${state.version}）：旧提示与迟到方案已失效，` +
+      `请重新“获取拆行提示”或“计算返工方案”。`);
   } catch (e) { showBanner($("mainBanner"), "err", e.message); }
 };
 
-// ---------- 求解 + 轮询（版本核对，迟到结果不恢复旧指引） ----------
+// ---------- 求解 + 轮询 ----------
+// 求解响应会立即带回“拆行提示”：完整针位方案（受 SOLVE_DELAY 放慢）
+// 尚未算出时，织工已可按提示逐行报拆。提示驱动的报拆会登记到同一
+// 求解 session，任务结束时按剩余实录出完整方案；其他改动则使任务 stale。
 $("solveBtn").onclick = async () => {
   try {
     clearBanner($("mainBanner"));
-    const submittedVersion = state.version;
-    const { job_id } = await api(`/api/patterns/${state.id}/solve`, { method: "POST" });
+    guidedRipLog = [];
+    const body = await api(`/api/patterns/${state.id}/solve`, { method: "POST" });
+    const jobId = body.job_id;
+    currentHint = body.hint || null;
     $("solveBtn").disabled = true;
-    $("solveStatus").innerHTML = '<span class="spin"></span>求解中…';
+    $("solveStatus").innerHTML = '<span class="spin"></span>完整方案求解中…' +
+      '（提示已可用于先拆）';
+    renderHintPanel();
     pollTimer = setInterval(async () => {
       try {
-        const job = await api(`/api/jobs/${job_id}`);
+        const job = await api(`/api/jobs/${jobId}`);
         if (job.status === "running") return;
         clearInterval(pollTimer); pollTimer = null;
         $("solveBtn").disabled = false;
         $("solveStatus").textContent = "";
         const fresh = await api(`/api/patterns/${state.id}`);
-        if (job.status === "stale" || job.version !== fresh.version
-            || submittedVersion !== fresh.version) {
-          state = fresh; stateVersion = fresh.version;
-          applyState();
-          showBanner($("mainBanner"), "warn",
-            "计算完成时图样已变化（求解期间发生报拆/录入），该迟到结果已丢弃，旧指引不会恢复。请重新计算。");
-          return;
-        }
         state = fresh; stateVersion = fresh.version;
-        applyState();
+        const planReady = job.status === "done" && fresh.solution
+          && fresh.solution.version === fresh.version;
+        if (planReady) {
+          const ripLog = guidedRipLog.slice();
+          currentHint = null;
+          applyState();
+          const sol = fresh.solution.payload;
+          if (ripLog.length) {
+            showBanner($("mainBanner"), "ok",
+              `本轮已按提示报拆 ${ripLog.length} 行（行 ${ripLog.join("、")}），` +
+              `完整方案已按剩余实录出图。\n` +
+              `剩余实录下：最少拆 ${sol.rows_to_rip.length} 行` +
+              `（保留前 ${sol.retained} 行）；` +
+              (sol.rows_to_rip.length ? `待拆清单仅列 ${sol.rows_to_rip.join(", ")}。` : "待拆清单已空。") +
+              `补织藏线总数 ${sol.suffix_tuck_count} 处。`);
+          }
+        } else {
+          currentHint = null;
+          applyState();
+          const why = job.status === "error" ? ("求解出错：" + (job.error || ""))
+            : "计算完成时图样已发生其他改动（手工录入/报拆/改 L），旧提示与迟到方案已失效，未恢复旧指引。";
+          showBanner($("mainBanner"), "warn", why + " 请按当前实录重新获取提示或计算。");
+        }
       } catch (e) {
         clearInterval(pollTimer); pollTimer = null;
         $("solveBtn").disabled = false;
         $("solveStatus").textContent = "";
         showBanner($("mainBanner"), "err", e.message);
       }
-    }, 400);
+    }, 300);
   } catch (e) { showBanner($("mainBanner"), "err", e.message); }
 };
 
